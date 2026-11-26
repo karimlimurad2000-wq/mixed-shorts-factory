@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "id": "why-cant-you-tickle-yourself",
+  "title": "Why You Can't Tickle Yourself",
+  "voice": "female",
+  "style": {
+    "theme": "dark",
+    "accent_color": "#E94560"
+  },
+  "music": {
+    "track": "auto",
+    "volume": 0.12
+  },
+  "scenes": [
+    {
+      "narration": "Try to tickle yourself right now. Go ahead. Nothing happens, right?",
+      "headline": "TRY THIS",
+      "background": { "type": "generated", "style": "particles" },
+      "foreground": { "type": "stickman", "action": "shrug", "position": "center" },
+      "sfx": "pop",
+      "transition": "cut"
+    },
+    {
+      "narration": "That's not because you're boring. It's because your brain is a prediction machine.",
+      "background": { "type": "stock", "query": "abstract neurons glowing" },
+      "foreground": { "type": "motion", "template": "title", "text": "Your brain predicts", "subtext": "everything you do" },
+      "sfx": "whoosh",
+      "transition": "zoom"
+    },
+    {
+      "narration": "Every time you move, a part of your brain called the cerebellum predicts exactly what you will feel.",
+      "background": { "type": "stock", "query": "hand fingers close up" },
+      "foreground": { "type": "stickman", "action": "point", "position": "right" },
+      "sfx": "click",
+      "transition": "slide"
+    },
+    {
+      "narration": "When the touch matches the prediction, your brain turns the feeling down.",
+      "background": { "type": "generated", "style": "gradient" },
+      "foreground": { "type": "motion", "template": "compare", "left": "Predicted", "right": "Muted" },
+      "sfx": "whoosh",
+      "transition": "fade"
+    },
+    {
+      "narration": "Tickling works because it is unpredictable. Someone else's fingers surprise your brain.",
+      "background": { "type": "stock", "query": "friends laughing" },
+      "foreground": { "type": "none" },
+      "headline": "SURPRISE = TICKLE",
+      "sfx": "pop",
+      "transition": "cut"
+    },
+    {
+      "narration": "In one experiment, scientists used a robot to add a tiny delay to people's own touch.",
+      "background": { "type": "generated", "style": "grid" },
+      "foreground": { "type": "stickman", "action": "think", "position": "left" },
+      "sfx": "click",
+      "transition": "slide"
+    },
+    {
+      "narration": "Just a fraction of a second, and suddenly it tickled more.",
+      "background": { "type": "generated", "style": "waves" },
+      "foreground": { "type": "motion", "template": "big_number", "text": "< 1 sec", "subtext": "of delay" },
+      "sfx": "ding",
+      "transition": "zoom"
+    },
+    {
+      "narration": "So your brain is not ignoring you. It is just one step ahead. Follow for more brain facts!",
+      "background": { "type": "generated", "style": "particles" },
+      "foreground": { "type": "stickman", "action": "celebrate", "position": "center" },
+      "headline": "FOLLOW FOR MORE",
+      "sfx": "ding",
+      "transition": "fade"
+    }
+  ],
+  "metadata": {
+    "youtube_title": "Why You Can't Tickle Yourself",
+    "description": "Your brain predicts your own touch and turns it down. Here's how.",
+    "hashtags": ["shorts", "brain", "science", "facts"]
+  }
+}
