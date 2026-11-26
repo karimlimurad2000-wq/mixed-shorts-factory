@@ -278,7 +278,7 @@ def main():
             print(f"FAILED: video {index}: {exc}")
 
         if index < count:
-            time.sleep(3)
+            time.sleep(15)
 
     print(f"\nFinished: {successful}/{count} videos generated.")
     return 0 if successful == count else 1
