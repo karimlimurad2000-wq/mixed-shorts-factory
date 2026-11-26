@@ -1,0 +1,56 @@
+
+name: Stage 3 - Daily AI Generation
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  generate:
+    name: Generate 5 Shorts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Generate 5 productions
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: gemini-3.8-flash
+        run: python factory/generate.py 5
+
+      - name: Validate generated files
+        run: python factory/validate.py productions/generated/
+
+      - name: Save generated productions
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add productions/generated/
+          if ! git diff --cached --quiet; then
+            git commit -m "Generate daily Shorts"
+            git push
+          else
+            echo "No new files to commit"
+          fi
+
+      - name: Keep generated files as backup
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-shorts
+          path: productions/generated/
+          if-no-files-found: ignore
