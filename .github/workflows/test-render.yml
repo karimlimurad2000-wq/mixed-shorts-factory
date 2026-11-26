@@ -1,0 +1,55 @@
+name: Stage 1 - Test Render
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Install FFmpeg and fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          ffmpeg -version | head -n 1
+
+      - name: Render 5-second test video
+        run: |
+          mkdir -p output
+          F=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+          ffmpeg -y -hide_banner -loglevel error \
+            -f lavfi -i "color=c=0x1a1a2e:s=1080x1920:r=30:d=5" \
+            -f lavfi -i "color=c=0xe94560:s=1080x24:r=30:d=5" \
+            -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=5" \
+            -filter_complex "[0:v][1:v]overlay=x='-W+W*t/5':y=1600[bg];[bg]drawtext=fontfile=$F:text='MIXED SHORTS':fontcolor=white:fontsize=110:x=(w-text_w)/2:y=600,drawtext=fontfile=$F:text='FACTORY':fontcolor=0xe94560:fontsize=110:x=(w-text_w)/2:y=740,drawtext=fontfile=$F:text='Test render OK':fontcolor=white@0.8:fontsize=60:x=(w-text_w)/2:y=1000,drawtext=fontfile=$F:text='%{eif\:5-t\:d}':fontcolor=white:fontsize=200:x=(w-text_w)/2:y=1150[v];[2:a]volume=0.15,afade=t=in:d=0.3,afade=t=out:st=4.5:d=0.5[a]" \
+            -map "[v]" -map "[a]" \
+            -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p \
+            -c:a aac -b:a 128k -movflags +faststart -t 5 \
+            output/test_video.mp4
+          ls -lh output/test_video.mp4
+
+      - name: Check the video is correct
+        run: |
+          SIZE=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 output/test_video.mp4)
+          echo "Video size: $SIZE"
+          if [ "$SIZE" != "1080x1920" ]; then
+            echo "ERROR: expected 1080x1920 but got $SIZE"
+            exit 1
+          fi
+          echo "Video check passed."
+
+      - name: Publish video as a GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="test-${{ github.run_number }}"
+          gh release create "$TAG" output/test_video.mp4 \
+            --repo "${{ github.repository }}" \
+            --title "Test render #${{ github.run_number }}" \
+            --notes "Stage 1 test video (5 seconds, 1080x1920)."
+          echo "Release $TAG created."
