@@ -1,7 +1,7 @@
 
 """
-Mixed Shorts Factory - AI production generator.
-Creates five validated Shorts production JSON files.
+Mixed Shorts Factory - AI production generator V2.
+Automatic model fallback and quota protection.
 """
 
 import json
@@ -16,27 +16,53 @@ from pathlib import Path
 
 from validate import check_production
 
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
-API_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+MODELS = list(dict.fromkeys([
+    os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"),
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash"
+]))
+
+API_URL = (
+    "https://generativelanguage.googleapis.com"
+    "/v1beta/interactions"
+)
+
 OUTPUT_DIR = Path("productions/generated")
 DEFAULT_COUNT = 5
+MAX_ATTEMPTS = 2
+DISABLED_MODELS = set()
+
+
+class GeminiAPIError(RuntimeError):
+    def __init__(self, status, detail):
+        self.status = status
+        super().__init__(f"HTTP {status}: {detail}")
 
 
 def recent_titles():
     titles = []
+
     for path in Path("productions").rglob("*.json"):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(
+                path.read_text(encoding="utf-8")
+            )
             title = data.get("title")
+
             if isinstance(title, str):
                 titles.append(title)
+
         except (OSError, json.JSONDecodeError, AttributeError):
             continue
+
     return titles[-50:]
 
 
 def build_prompt(index, today, previous_titles):
-    previous = "\n".join(f"- {title}" for title in previous_titles)
+    previous = "\n".join(
+        f"- {title}" for title in previous_titles
+    )
+
     return f"""
 You are the creative producer of Mixed Shorts Factory,
 a professional educational YouTube Shorts channel.
@@ -126,9 +152,9 @@ Make this video different from the previous titles.
 """
 
 
-def call_gemini(prompt, api_key):
+def call_gemini(prompt, api_key, model):
     body = {
-        "model": MODEL,
+        "model": model,
         "input": prompt
     }
 
@@ -143,76 +169,148 @@ def call_gemini(prompt, api_key):
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            result = json.loads(response.read().decode("utf-8"))
+        with urllib.request.urlopen(
+            request, timeout=90
+        ) as response:
+            result = json.loads(
+                response.read().decode("utf-8")
+            )
+
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(
-            f"Gemini API returned HTTP {exc.code}: {detail[:1000]}"
+        detail = exc.read().decode(
+            "utf-8", errors="replace"
+        )
+        raise GeminiAPIError(
+            exc.code, detail[:1000]
         ) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Network error: {exc.reason}") from exc
+
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise RuntimeError(
+            f"Network error: {exc}"
+        ) from exc
 
     if result.get("status") != "completed":
         raise RuntimeError(
-            f"Gemini interaction status: {result.get('status', 'unknown')}"
+            f"Interaction status: {result.get('status')}"
         )
 
     text_parts = []
+
     for step in result.get("steps", []):
         if step.get("type") == "model_output":
             for part in step.get("content", []):
                 if part.get("type") == "text":
-                    text_parts.append(part.get("text", ""))
+                    text_parts.append(
+                        part.get("text", "")
+                    )
 
     output = "\n".join(text_parts).strip()
+
     if not output:
-        raise RuntimeError("Gemini returned no text output.")
+        raise RuntimeError("Gemini returned no text.")
 
-    output = re.sub(r"^```(?:json)?\s*", "", output)
+    output = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        output,
+        flags=re.IGNORECASE
+    )
+
     output = re.sub(r"\s*```$", "", output)
-    return json.loads(output)
 
+    data = json.loads(output)
+
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object.")
+
+    return data
 
 
 def generate_one(index, today, previous_titles, api_key):
     prompt = build_prompt(index, today, previous_titles)
-    max_attempts = 5
+    last_error = "No available models."
 
-    for attempt in range(1, max_attempts + 1):
-        try:
-            data = call_gemini(prompt, api_key)
-            clean, errors, warnings = check_production(data)
+    for model in MODELS:
 
-            if errors:
-                details = "\n".join(errors)
-                raise ValueError(
-                    f"Validator rejected the production:\n{details}"
+        if model in DISABLED_MODELS:
+            continue
+
+        print(f"Using model: {model}", flush=True)
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+
+            try:
+                data = call_gemini(
+                    prompt, api_key, model
                 )
 
-            return clean, warnings
+                clean, errors, warnings = check_production(data)
 
-        except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
-            print(
-                f"Attempt {attempt}/{max_attempts} "
-                f"failed for video {index}: {exc}"
-            )
+                if errors:
+                    raise ValueError(
+                        "Validator rejected production:\n"
+                        + "\n".join(errors)
+                    )
 
-            if attempt == max_attempts:
-                raise
+                print(
+                    f"Model successful: {model}",
+                    flush=True
+                )
 
-            error_text = str(exc)
+                return clean, warnings
 
-            if "HTTP 429" in error_text:
-                wait_seconds = 65
-            elif "HTTP 503" in error_text:
-                wait_seconds = min(20 * attempt, 90)
-            else:
-                wait_seconds = 10 * attempt
+            except GeminiAPIError as exc:
+                last_error = str(exc)
 
-            print(f"Waiting {wait_seconds} seconds before retry...")
-            time.sleep(wait_seconds)
+                print(
+                    f"Model {model}, attempt "
+                    f"{attempt}/{MAX_ATTEMPTS}: {exc}",
+                    flush=True
+                )
 
+                if exc.status in (401, 403):
+                    raise
+
+                if exc.status in (429, 404, 402, 400):
+                    print(
+                        f"Disabling model: {model}",
+                        flush=True
+                    )
+                    DISABLED_MODELS.add(model)
+                    break
+
+                if exc.status in (500, 502, 503, 504):
+                    if attempt < MAX_ATTEMPTS:
+                        print(
+                            "Retrying in 15 seconds...",
+                            flush=True
+                        )
+                        time.sleep(15)
+                    else:
+                        DISABLED_MODELS.add(model)
+
+                else:
+                    raise
+
+            except (RuntimeError, ValueError) as exc:
+                last_error = str(exc)
+
+                print(
+                    f"Attempt {attempt} failed: {exc}",
+                    flush=True
+                )
+
+                if attempt < MAX_ATTEMPTS:
+                    time.sleep(10)
+
+        print(
+            "Switching to next available model...",
+            flush=True
+        )
+
+    raise RuntimeError(
+        f"All available models failed: {last_error}"
+    )
 
 
 def save_production(data, today, index):
@@ -223,22 +321,29 @@ def save_production(data, today, index):
     path = folder / filename
 
     if path.exists():
-        raise FileExistsError(f"Refusing to overwrite existing file: {path}")
+        raise FileExistsError(
+            f"Refusing to overwrite: {path}"
+        )
 
     path.write_text(
-        json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(
+            data, indent=2, ensure_ascii=False
+        ) + "\n",
         encoding="utf-8"
     )
+
     return path
 
 
 def main():
     api_key = os.getenv("GEMINI_API_KEY")
+
     if not api_key:
         print("ERROR: GEMINI_API_KEY secret is missing.")
         return 1
 
     count = DEFAULT_COUNT
+
     if len(sys.argv) > 1:
         try:
             count = int(sys.argv[1])
@@ -254,33 +359,93 @@ def main():
     titles = recent_titles()
     successful = 0
 
-    print(f"Generating {count} Shorts for {today}...")
+    print("Mixed Shorts Factory V2", flush=True)
+    print(f"Available models: {MODELS}", flush=True)
+
+    print(
+        f"Generating {count} Shorts for {today}...",
+        flush=True
+    )
 
     for index in range(1, count + 1):
-        print(f"\nGenerating video {index}/{count}...")
+
+        if all(
+            model in DISABLED_MODELS
+            for model in MODELS
+        ):
+            print(
+                "STOP: All models are unavailable.",
+                flush=True
+            )
+            break
+
+        print(
+            f"\nGenerating video {index}/{count}...",
+            flush=True
+        )
+
+        existing = list(
+            (OUTPUT_DIR / today).glob(
+                f"short-{index:02d}-*.json"
+            )
+        )
+
+        if existing:
+            print(
+                f"SKIPPED: {existing[0]} already exists.",
+                flush=True
+            )
+            successful += 1
+            continue
 
         try:
             clean, warnings = generate_one(
                 index, today, titles, api_key
             )
-            path = save_production(clean, today, index)
+
+            path = save_production(
+                clean, today, index
+            )
+
             titles.append(clean["title"])
             successful += 1
 
-            print(f"SUCCESS: {path}")
-            print(f"Title: {clean['title']}")
-            print(f"Estimated duration: {clean['estimated_seconds']}s")
+            print(f"SUCCESS: {path}", flush=True)
+            print(
+                f"Title: {clean['title']}",
+                flush=True
+            )
+
+            print(
+                f"Estimated duration: "
+                f"{clean['estimated_seconds']}s",
+                flush=True
+            )
 
             for warning in warnings:
-                print(f"WARNING: {warning}")
+                print(f"WARNING: {warning}", flush=True)
+
+        except GeminiAPIError as exc:
+            print(f"API ERROR: {exc}", flush=True)
+            break
 
         except Exception as exc:
-            print(f"FAILED: video {index}: {exc}")
+            print(
+                f"FAILED: video {index}: {exc}",
+                flush=True
+            )
 
-        if index < count:
+        if index < count and not all(
+            model in DISABLED_MODELS
+            for model in MODELS
+        ):
             time.sleep(15)
 
-    print(f"\nFinished: {successful}/{count} videos generated.")
+    print(
+        f"\nFinished: {successful}/{count} videos generated.",
+        flush=True
+    )
+
     return 0 if successful == count else 1
 
 
