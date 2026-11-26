@@ -174,26 +174,45 @@ def call_gemini(prompt, api_key):
     return json.loads(output)
 
 
+
 def generate_one(index, today, previous_titles, api_key):
     prompt = build_prompt(index, today, previous_titles)
+    max_attempts = 5
 
-    for attempt in range(1, 4):
+    for attempt in range(1, max_attempts + 1):
         try:
             data = call_gemini(prompt, api_key)
-
             clean, errors, warnings = check_production(data)
 
             if errors:
                 details = "\n".join(errors)
-                raise ValueError(f"Validator rejected the production:\n{details}")
+                raise ValueError(
+                    f"Validator rejected the production:\n{details}"
+                )
 
             return clean, warnings
 
         except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
-            print(f"Attempt {attempt}/3 failed for video {index}: {exc}")
-            if attempt == 3:
+            print(
+                f"Attempt {attempt}/{max_attempts} "
+                f"failed for video {index}: {exc}"
+            )
+
+            if attempt == max_attempts:
                 raise
-            time.sleep(attempt * 5)
+
+            error_text = str(exc)
+
+            if "HTTP 429" in error_text:
+                wait_seconds = 65
+            elif "HTTP 503" in error_text:
+                wait_seconds = min(20 * attempt, 90)
+            else:
+                wait_seconds = 10 * attempt
+
+            print(f"Waiting {wait_seconds} seconds before retry...")
+            time.sleep(wait_seconds)
+
 
 
 def save_production(data, today, index):
