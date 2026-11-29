@@ -1,357 +1,721 @@
+
 """
-Mixed Shorts Factory - production file validator.
-
-Checks a production JSON file and explains every problem in plain English.
-Other factory scripts call load_production() to get a checked file with
-all optional settings filled in with defaults.
-
-Usage:
-    python factory/validate.py                 (checks every file in productions/)
-    python factory/validate.py path/to/file.json
+Mixed Shorts Factory - AI Generator V3
+Automatic fallback, structured JSON and validation.
 """
 
 import json
-import os
 import re
+import os
 import sys
+import time
+import urllib.request
+import urllib.error
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# Allowed values (the "schema")
-# ---------------------------------------------------------------------------
-SCHEMA_VERSION = 1
-VOICES = {"female", "male"}
-THEMES = {"dark", "light", "neon", "warm"}
-GENERATED_STYLES = {"gradient", "particles", "grid", "waves"}
-STICKMAN_ACTIONS = {"idle", "walk", "wave", "point", "think", "jump", "celebrate", "shrug"}
-POSITIONS = {"left", "center", "right"}
-MOTION_TEMPLATES = {"title", "big_number", "list", "compare", "quote"}
-SFX = {"none", "whoosh", "pop", "ding", "click"}
-TRANSITIONS = {"cut", "fade", "slide", "zoom"}
+from validate import check_production, load_production
 
-MIN_SCENES, MAX_SCENES = 3, 12
-MAX_NARRATION_CHARS = 400
-MAX_HEADLINE_CHARS = 40
-MAX_MOTION_TEXT_CHARS = 60
-WORDS_PER_SECOND = 2.6      # typical Piper speaking speed
-PAUSE_PER_SCENE = 0.3       # seconds of breathing room per scene
-MIN_SECONDS, MAX_SECONDS = 30, 60
+MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash"
+]
 
-ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{1,58}[a-z0-9]$")
-COLOR_PATTERN = re.compile(r"^#[0-9A-Fa-f]{6}$")
-SMART_CHARS = {"\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'"}
+API_URL = (
+    "https://generativelanguage.googleapis.com"
+    "/v1beta/interactions"
+)
 
+OUTPUT_DIR = Path("productions/generated")
+DEFAULT_COUNT = 5
+MAX_ATTEMPTS = 2
+DISABLED_MODELS = set()
 
-# ---------------------------------------------------------------------------
-# Reading the file
-# ---------------------------------------------------------------------------
-def _explain_json_error(text, err):
-    """Turn a Python JSON error into a friendly message."""
-    lines = text.splitlines()
-    line_text = lines[err.lineno - 1].strip() if 0 < err.lineno <= len(lines) else ""
-    msg = f"The file is not valid JSON (line {err.lineno}, column {err.colno}): {err.msg}."
-    if line_text:
-        msg += f"\n    Problem line: {line_text[:120]}"
-    if any(c in text for c in ("\u201c", "\u201d")):
-        msg += ("\n    HINT: the file contains curly \"smart quotes\" (\u201c \u201d). "
-                "JSON needs straight quotes (\"). Your keyboard may have changed them.")
-    before = text[:err.pos].rstrip()
-    after = text[err.pos:].lstrip()
-    if "trailing comma" in err.msg or (before.endswith(",") and after[:1] in ("}", "]")):
-        msg += "\n    HINT: there is an extra comma before a closing } or ]. Remove it."
-    elif "Expecting ',' delimiter" in err.msg:
-        msg += "\n    HINT: a comma is missing at the end of the previous line."
-    return msg
+THEMES = ["dark", "neon", "light", "warm"]
+COLORS = ["#E94560", "#00D4FF", "#FFD166", "#06D6A0"]
+BACKGROUNDS = ["gradient", "particles", "grid", "waves"]
+ACTIONS = ["think", "point", "wave", "walk", "jump", "celebrate"]
+POSITIONS = ["center", "left", "right"]
+
+AI_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "description": {"type": "string"},
+        "scenes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "narration": {"type": "string"},
+                    "headline": {"type": "string"}
+                },
+                "required": ["narration", "headline"]
+            }
+        }
+    },
+    "required": ["title", "description", "scenes"]
+}
 
 
-def read_json(path):
-    """Return (data, error_message)."""
-    try:
-        raw = Path(path).read_bytes()
-    except OSError as e:
-        return None, f"Cannot open the file: {e}"
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return None, "The file is not UTF-8 text. Re-create it in the GitHub editor."
-    if not text.strip():
-        return None, "The file is empty."
-    try:
-        return json.loads(text), None
-    except json.JSONDecodeError as e:
-        return None, _explain_json_error(text, e)
+class GeminiAPIError(RuntimeError):
+
+    def __init__(self, status, detail):
+        self.status = status
+        super().__init__(f"HTTP {status}: {detail}")
 
 
-# ---------------------------------------------------------------------------
-# Checking helpers
-# ---------------------------------------------------------------------------
-def _text(obj, key, where, errors, required=True, max_len=None):
-    value = obj.get(key)
-    if value is None:
-        if required:
-            errors.append(f"{where}: \"{key}\" is missing.")
-        return None
-    if not isinstance(value, str) or not value.strip():
-        errors.append(f"{where}: \"{key}\" must be non-empty text.")
-        return None
-    if max_len and len(value) > max_len:
-        errors.append(f"{where}: \"{key}\" is {len(value)} characters; the limit is {max_len}.")
-    return value.strip()
+def log(message):
+    print(message, flush=True)
 
 
-def _describe_type(value):
-    """Plain-English name for a JSON value's type."""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true/false"
-    if isinstance(value, (int, float)):
-        return "a number"
-    if isinstance(value, list):
-        return "a list [ ... ]"
-    if isinstance(value, dict):
-        return "an object { ... }"
-    return "an unsupported value"
+def recent_titles():
+    titles = []
+
+    files = sorted(
+        Path("productions").rglob("*.json"),
+        key=lambda p: p.stat().st_mtime
+    )
+
+    for path in files:
+        try:
+            data = json.loads(
+                path.read_text(encoding="utf-8")
+            )
+
+            title = data.get("title")
+
+            if isinstance(title, str):
+                titles.append(title)
+
+        except (OSError, ValueError, AttributeError):
+            continue
+
+    return titles[-100:]
 
 
-def _choice(obj, key, allowed, default, where, errors):
-    """Return obj[key] if it is one of the allowed texts, else report and use default.
-
-    Only strings are compared against the allowed set, so lists, objects,
-    numbers, true/false and null can never crash the check.
-    """
-    value = obj.get(key, default)
-    options = ", ".join(sorted(allowed))
-    if isinstance(value, str):
-        if value in allowed:
-            return value
-        shown = value if len(value) <= 40 else value[:40] + "..."
-        errors.append(f"{where}: \"{key}\" is \"{shown}\". Allowed values: {options}.")
-    else:
-        errors.append(f"{where}: \"{key}\" must be text, but it is {_describe_type(value)}. "
-                      f"Allowed values: {options}.")
-    return default
+def title_key(title):
+    return re.sub(
+        r"\W+", "", title.casefold()
+    )
 
 
-def _number(obj, key, default, low, high, where, errors):
-    value = obj.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
-        errors.append(f"{where}: \"{key}\" must be a number from {low} to {high}.")
-        return default
-    return value
+def shorten(text, limit):
+    if not isinstance(text, str):
+        raise ValueError("Expected text.")
+
+    text = " ".join(text.split())
+
+    if not text:
+        raise ValueError("Empty text.")
+
+    if len(text) <= limit:
+        return text
+
+    return text[:limit - 3].rstrip() + "..."
 
 
-def _check_background(scene, where, errors):
-    bg = scene.get("background", {"type": "generated", "style": "gradient"})
-    if not isinstance(bg, dict):
-        errors.append(f"{where}: \"background\" must be an object like {{\"type\": \"generated\"}}.")
-        return {"type": "generated", "style": "gradient"}
-    kind = _choice(bg, "type", {"stock", "generated"}, "generated", f"{where} background", errors)
-    style = _choice(bg, "style", GENERATED_STYLES, "gradient", f"{where} background", errors)
-    result = {"type": kind, "style": style}
-    if kind == "stock":
-        result["query"] = _text(bg, "query", f"{where} background", errors, max_len=80)
-    return result
+def build_prompt(index, today, titles, feedback=""):
+    previous = "\n".join(
+        f"- {title}" for title in titles[-50:]
+    )
+
+    topics = [
+        "Science and nature",
+        "History and inventions",
+        "Space and technology",
+        "Animals and the human body",
+        "Interesting facts and psychology"
+    ]
+
+    category = topics[(index - 1) % len(topics)]
+
+    return f"""
+You are the creative producer of Mixed Shorts Factory.
+
+Create ONE original English educational YouTube Short.
+
+Date: {today}
+Video number: {index}
+Topic category: {category}
+
+CONTENT REQUIREMENTS:
+
+- Use accurate and interesting facts.
+- Start with a powerful curiosity-driven hook.
+- Explain one clear idea.
+- Use natural American English.
+- Make the ending memorable.
+- Do not invent statistics or scientific claims.
+- Do not use copyrighted characters.
+- Do not imitate named creators.
+- Avoid misleading clickbait.
+- Write 5 to 8 scenes.
+- Total narration: 85 to 125 words.
+- Each narration: maximum 400 characters.
+- Each headline: maximum 40 characters.
+- Video title: maximum 100 characters.
+- Description: maximum 300 characters.
+- All text must be non-empty.
+- Return JSON only.
+
+Do not repeat these previous video titles:
+
+{previous or "No previous titles."}
+
+Previous validation feedback:
+{feedback or "None."}
+
+Required JSON:
+
+{{
+  "title": "Interesting video title",
+  "description": "Accurate video description",
+  "scenes": [
+    {{
+      "narration": "English spoken narration.",
+      "headline": "Short headline"
+    }}
+  ]
+}}
+
+Return 5-8 complete scenes.
+Check all requirements before responding.
+"""
 
 
-def _check_foreground(scene, where, errors):
-    fg = scene.get("foreground", {"type": "none"})
-    w = f"{where} foreground"
-    if not isinstance(fg, dict):
-        errors.append(f"{w}: must be an object like {{\"type\": \"none\"}}.")
-        return {"type": "none"}
-    kind = _choice(fg, "type", {"stickman", "motion", "none"}, "none", w, errors)
-    if kind == "stickman":
-        return {"type": kind,
-                "action": _choice(fg, "action", STICKMAN_ACTIONS, "idle", w, errors),
-                "position": _choice(fg, "position", POSITIONS, "center", w, errors)}
-    if kind == "motion":
-        template = _choice(fg, "template", MOTION_TEMPLATES, "title", w, errors)
-        result = {"type": kind, "template": template}
-        if template == "compare":
-            result["left"] = _text(fg, "left", w, errors, max_len=MAX_MOTION_TEXT_CHARS)
-            result["right"] = _text(fg, "right", w, errors, max_len=MAX_MOTION_TEXT_CHARS)
-        elif template == "list":
-            items = fg.get("items")
-            if (not isinstance(items, list) or not 2 <= len(items) <= 5
-                    or not all(isinstance(i, str) and i.strip() for i in items)):
-                errors.append(f"{w}: \"items\" must be a list of 2 to 5 short texts.")
-                items = []
-            result["items"] = [i.strip()[:MAX_MOTION_TEXT_CHARS] for i in items]
-            result["text"] = _text(fg, "text", w, errors, required=False, max_len=MAX_MOTION_TEXT_CHARS)
-        else:
-            result["text"] = _text(fg, "text", w, errors, max_len=MAX_MOTION_TEXT_CHARS)
-        result["subtext"] = _text(fg, "subtext", w, errors, required=False,
-                                  max_len=MAX_MOTION_TEXT_CHARS)
-        return result
-    return {"type": "none"}
+def call_gemini(prompt, api_key, model):
 
-
-# ---------------------------------------------------------------------------
-# Main check
-# ---------------------------------------------------------------------------
-def check_production(data):
-    """Return (clean_data, errors, warnings). clean_data has defaults filled in."""
-    errors, warnings = [], []
-    if not isinstance(data, dict):
-        return None, ["The file must start with { and end with }."], warnings
-
-    # bool is a subclass of int in Python (True == 1), and 1.0 == 1, so the
-    # type is checked explicitly: only a real whole number is accepted.
-    version = data.get("schema_version")
-    if isinstance(version, bool) or not isinstance(version, int):
-        if "schema_version" not in data:
-            found = "missing"
-        elif isinstance(version, float):
-            found = f"the decimal number {version}"
-        elif isinstance(version, str):
-            found = f"the text \"{version[:20]}\""
-        else:
-            found = _describe_type(version)
-        errors.append(f"\"schema_version\" must be the whole number {SCHEMA_VERSION} "
-                      f"(no quotes, no decimal point), but it is {found}.")
-    elif version != SCHEMA_VERSION:
-        errors.append(f"\"schema_version\" is {version}, but this factory only "
-                      f"understands version {SCHEMA_VERSION}.")
-
-    pid = data.get("id")
-    if not isinstance(pid, str) or not ID_PATTERN.match(pid):
-        errors.append("\"id\" must be 3-60 characters: lowercase letters, numbers and dashes "
-                      "(example: \"why-cats-purr\").")
-
-    clean = {
-        "schema_version": SCHEMA_VERSION,
-        "id": pid,
-        "title": _text(data, "title", "Top level", errors, max_len=100),
-        "voice": _choice(data, "voice", VOICES, "female", "Top level", errors),
+    body = {
+        "model": model,
+        "input": prompt,
+        "response_format": {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": AI_SCHEMA
+        }
     }
 
-    style = data.get("style", {})
-    if not isinstance(style, dict):
-        errors.append("\"style\" must be an object.")
-        style = {}
-    accent = style.get("accent_color", "#E94560")
-    if not isinstance(accent, str) or not COLOR_PATTERN.match(accent):
-        errors.append("style: \"accent_color\" must look like \"#E94560\".")
-        accent = "#E94560"
-    clean["style"] = {"theme": _choice(style, "theme", THEMES, "dark", "style", errors),
-                      "accent_color": accent.upper()}
+    request = urllib.request.Request(
+        API_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key
+        },
+        method="POST"
+    )
 
-    music = data.get("music", {})
-    if not isinstance(music, dict):
-        errors.append("\"music\" must be an object.")
-        music = {}
-    track = music.get("track", "auto")
-    if not isinstance(track, str) or not track.strip():
-        errors.append("music: \"track\" must be \"auto\", \"none\" or a file name.")
-        track = "auto"
-    clean["music"] = {"track": track.strip(),
-                      "volume": _number(music, "volume", 0.12, 0.0, 0.5, "music", errors)}
+    try:
+        with urllib.request.urlopen(
+            request, timeout=90
+        ) as response:
 
-    scenes = data.get("scenes")
-    if not isinstance(scenes, list):
-        errors.append("\"scenes\" is missing or is not a list [ ... ].")
-        scenes = []
-    elif not MIN_SCENES <= len(scenes) <= MAX_SCENES:
-        errors.append(f"There are {len(scenes)} scenes; use {MIN_SCENES} to {MAX_SCENES}.")
+            result = json.loads(
+                response.read().decode("utf-8")
+            )
 
-    clean_scenes, total_words = [], 0
-    for n, scene in enumerate(scenes, start=1):
-        where = f"Scene {n}"
+    except urllib.error.HTTPError as exc:
+
+        detail = exc.read().decode(
+            "utf-8", errors="replace"
+        )
+
+        raise GeminiAPIError(
+            exc.code, detail[:1500]
+        ) from exc
+
+    except (urllib.error.URLError, TimeoutError) as exc:
+
+        raise RuntimeError(
+            f"Network error: {exc}"
+        ) from exc
+
+    if result.get("status") != "completed":
+
+        raise RuntimeError(
+            "Interaction status: "
+            + str(result.get("status"))
+        )
+
+    parts = []
+
+    for step in result.get("steps", []):
+
+        if step.get("type") == "model_output":
+
+            for part in step.get("content", []):
+
+                if part.get("type") == "text":
+                    parts.append(part.get("text", ""))
+
+    # Compatibility with older response structures.
+
+    if not parts:
+        for part in result.get("outputs", []):
+            if part.get("type") == "text":
+                parts.append(part.get("text", ""))
+
+    output = "\n".join(parts).strip()
+
+    if not output:
+        raise RuntimeError("Gemini returned no text.")
+
+    output = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        output,
+        flags=re.IGNORECASE
+    )
+
+    output = re.sub(r"\s*```$", "", output)
+
+    data = json.loads(output)
+
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object.")
+
+    return data
+
+
+def make_production(ai, today, index):
+
+    title = shorten(ai.get("title"), 100)
+
+    description = shorten(
+        ai.get("description"), 300
+    )
+
+    slug = re.sub(
+        r"[^a-z0-9]+",
+        "-",
+        title.lower()
+    ).strip("-")
+
+    slug = slug[:38].strip("-") or "education"
+
+    production_id = (
+        f"short-{today}-{index:02d}-{slug}"
+    )[:60].strip("-")
+
+    raw_scenes = ai.get("scenes")
+
+    if not isinstance(raw_scenes, list):
+        raise ValueError("Scenes must be a list.")
+
+    if not 5 <= len(raw_scenes) <= 8:
+        raise ValueError("Use 5 to 8 scenes.")
+
+    scenes = []
+    total_words = 0
+
+    for number, scene in enumerate(raw_scenes):
+
         if not isinstance(scene, dict):
-            errors.append(f"{where}: must be an object {{ ... }}.")
-            continue
-        narration = _text(scene, "narration", where, errors, max_len=MAX_NARRATION_CHARS)
-        if narration:
-            total_words += len(narration.split())
-            if any(c in narration for c in SMART_CHARS):
-                warnings.append(f"{where}: curly quotes in narration were made straight.")
-                for bad, good in SMART_CHARS.items():
-                    narration = narration.replace(bad, good)
-        clean_scenes.append({
-            "number": n,
-            "narration": narration,
-            "headline": _text(scene, "headline", where, errors, required=False,
-                              max_len=MAX_HEADLINE_CHARS),
-            "background": _check_background(scene, where, errors),
-            "foreground": _check_foreground(scene, where, errors),
-            "sfx": _choice(scene, "sfx", SFX, "none", where, errors),
-            "transition": _choice(scene, "transition", TRANSITIONS, "cut", where, errors),
-        })
-    clean["scenes"] = clean_scenes
+            raise ValueError(
+                f"Scene {number + 1} must be an object."
+            )
 
-    estimate = round(total_words / WORDS_PER_SECOND + PAUSE_PER_SCENE * len(clean_scenes), 1)
-    clean["estimated_seconds"] = estimate
-    if clean_scenes:
-        if estimate > MAX_SECONDS + 10:
-            errors.append(f"Narration is about {estimate}s long ({total_words} words). "
-                          f"Shorts must be under {MAX_SECONDS}s: cut about "
-                          f"{int((estimate - MAX_SECONDS) * WORDS_PER_SECOND)} words.")
-        elif estimate > MAX_SECONDS:
-            warnings.append(f"Estimated length {estimate}s is over {MAX_SECONDS}s. "
-                            f"The exact length is checked after the voice is made.")
-        elif estimate < MIN_SECONDS:
-            warnings.append(f"Estimated length {estimate}s is under {MIN_SECONDS}s "
-                            f"({total_words} words). Consider adding a sentence or two.")
+        narration = scene.get("narration")
 
-    meta = data.get("metadata", {})
-    clean["metadata"] = meta if isinstance(meta, dict) else {}
-    if not isinstance(meta, dict):
-        warnings.append("\"metadata\" is not an object and was ignored.")
+        if not isinstance(narration, str):
+            raise ValueError("Narration must be text.")
 
-    return (None if errors else clean), errors, warnings
+        narration = " ".join(narration.split())
 
+        if not narration:
+            raise ValueError("Empty narration.")
 
-def load_production(path):
-    """Read and check a file. Returns (clean_data, errors, warnings)."""
-    data, read_error = read_json(path)
-    if read_error:
-        return None, [read_error], []
-    return check_production(data)
+        if len(narration) > 400:
+            raise ValueError(
+                f"Scene {number + 1}: narration "
+                "exceeds 400 characters."
+            )
 
+        headline = shorten(
+            scene.get("headline"), 40
+        )
 
-# ---------------------------------------------------------------------------
-# Command line
-# ---------------------------------------------------------------------------
-def _write_summary(lines):
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        with open(summary, "a", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+        total_words += len(narration.split())
 
+        background = BACKGROUNDS[
+            (number + index) % len(BACKGROUNDS)
+        ]
 
-def main(argv):
-    paths = [Path(p) for p in argv] or sorted(Path("productions").rglob("*.json"))
-    if not paths:
-        print("No production files found in productions/.")
-        return 0
+        if number % 3 == 1:
 
-    failed = 0
-    report = ["## Production file check", ""]
-    for path in paths:
-        clean, errors, warnings = load_production(path)
-        if errors:
-            failed += 1
-            print(f"\nFAILED: {path}")
-            report.append(f"### \u274c {path}")
-            for e in errors:
-                print(f"  - {e}")
-                report.append(f"- {e}")
+            foreground = {
+                "type": "motion",
+                "template": "title",
+                "text": headline
+            }
+
         else:
-            print(f"\nOK: {path} ({len(clean['scenes'])} scenes, "
-                  f"about {clean['estimated_seconds']}s)")
-            report.append(f"### \u2705 {path}  \n{len(clean['scenes'])} scenes, "
-                          f"about {clean['estimated_seconds']} seconds")
-        for w in warnings:
-            print(f"  warning: {w}")
-            report.append(f"- \u26a0\ufe0f {w}")
-        report.append("")
 
-    print(f"\n{len(paths) - failed} of {len(paths)} file(s) passed.")
-    report.append(f"**{len(paths) - failed} of {len(paths)} file(s) passed.**")
-    _write_summary(report)
-    return 1 if failed else 0
+            foreground = {
+                "type": "stickman",
+                "action": ACTIONS[
+                    number % len(ACTIONS)
+                ],
+                "position": POSITIONS[
+                    number % len(POSITIONS)
+                ]
+            }
+
+        scene_data = {
+            "narration": narration,
+            "headline": headline,
+            "background": {
+                "type": "generated",
+                "style": background
+            },
+            "foreground": foreground,
+            "sfx": (
+                "pop" if number == 0 else "none"
+            ),
+            "transition": (
+                "fade" if number % 2 == 0 else "cut"
+            )
+        }
+
+        scenes.append(scene_data)
+
+    estimated_seconds = (
+        total_words / 2.6
+        + 0.3 * len(scenes)
+    )
+
+    if not 30 <= estimated_seconds <= 60:
+
+        raise ValueError(
+            f"Narration is {total_words} words "
+            f"and approximately {estimated_seconds:.1f}s. "
+            "Target 85-125 words."
+        )
+
+    production = {
+        "schema_version": 1,
+        "id": production_id,
+        "title": title,
+        "voice": (
+            "female" if index % 2 else "male"
+        ),
+        "style": {
+            "theme": THEMES[
+                (index - 1) % len(THEMES)
+            ],
+            "accent_color": COLORS[
+                (index - 1) % len(COLORS)
+            ]
+        },
+        "music": {
+            "track": "auto",
+            "volume": 0.12
+        },
+        "scenes": scenes,
+        "metadata": {
+            "youtube_title": title,
+            "description": description,
+            "hashtags": [
+                "#Shorts",
+                "#Education",
+                "#Facts",
+                "#DidYouKnow"
+            ]
+        }
+    }
+
+    return production
+
+
+def generate_one(index, today, titles, api_key):
+
+    last_error = "No available model."
+    feedback = ""
+
+    for model in MODELS:
+
+        if model in DISABLED_MODELS:
+            continue
+
+        log(f"Using model: {model}")
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+
+            try:
+
+                prompt = build_prompt(
+                    index, today, titles, feedback
+                )
+
+                ai_data = call_gemini(
+                    prompt, api_key, model
+                )
+
+                data = make_production(
+                    ai_data, today, index
+                )
+
+                clean, errors, warnings = (
+                    check_production(data)
+                )
+
+                if errors:
+
+                    feedback = " | ".join(
+                        str(error) for error in errors
+                    )
+
+                    raise ValueError(feedback)
+
+                if title_key(clean["title"]) in {
+                    title_key(t) for t in titles
+                }:
+
+                    raise ValueError(
+                        "Duplicate title. "
+                        "Choose a different topic."
+                    )
+
+                log(f"Model successful: {model}")
+                log("Validator PASSED")
+
+                return clean, warnings
+
+            except GeminiAPIError as exc:
+
+                last_error = str(exc)
+
+                log(
+                    f"{model} attempt "
+                    f"{attempt}/{MAX_ATTEMPTS}: {exc}"
+                )
+
+                if exc.status in (401, 403):
+                    raise
+
+                if exc.status in (
+                    400, 402, 404, 429
+                ):
+
+                    DISABLED_MODELS.add(model)
+
+                    log(
+                        f"Disabling model: {model}"
+                    )
+
+                    break
+
+                if exc.status in (
+                    500, 502, 503, 504
+                ):
+
+                    if attempt < MAX_ATTEMPTS:
+
+                        log(
+                            "Retrying in 15 seconds..."
+                        )
+
+                        time.sleep(15)
+
+                    else:
+
+                        DISABLED_MODELS.add(model)
+
+                else:
+                    raise
+
+            except (RuntimeError, ValueError) as exc:
+
+                last_error = str(exc)
+                feedback = last_error
+
+                log(
+                    f"Attempt {attempt} failed: "
+                    f"{last_error}"
+                )
+
+                if attempt < MAX_ATTEMPTS:
+                    time.sleep(10)
+
+        log("Switching to next available model...")
+
+    raise RuntimeError(
+        f"All available models failed: {last_error}"
+    )
+
+
+def save_production(data, today, index):
+
+    folder = OUTPUT_DIR / today
+
+    folder.mkdir(
+        parents=True, exist_ok=True
+    )
+
+    filename = (
+        f"short-{index:02d}-{data['id']}.json"
+    )
+
+    path = folder / filename
+
+    if path.exists():
+
+        raise FileExistsError(
+            f"Refusing to overwrite: {path}"
+        )
+
+    path.write_text(
+        json.dumps(
+            data,
+            indent=2,
+            ensure_ascii=False
+        ) + "\n",
+        encoding="utf-8"
+    )
+
+    return path
+
+
+def main():
+
+    api_key = os.getenv("GEMINI_API_KEY")
+
+    if not api_key:
+
+        log("ERROR: GEMINI_API_KEY is missing.")
+        return 1
+
+    count = DEFAULT_COUNT
+
+    if len(sys.argv) > 1:
+
+        try:
+            count = int(sys.argv[1])
+
+        except ValueError:
+
+            log(
+                "Usage: python factory/generate.py [1-5]"
+            )
+
+            return 1
+
+    if not 1 <= count <= 5:
+
+        log("Choose a number from 1 to 5.")
+        return 1
+
+    today = datetime.now(
+        ZoneInfo("Asia/Baku")
+    ).date().isoformat()
+
+    titles = recent_titles()
+    successful = 0
+
+    log("=" * 50)
+    log("MIXED SHORTS FACTORY V3")
+    log("=" * 50)
+
+    log(f"Date: {today}")
+    log(f"Target: {count} Shorts")
+    log(f"Primary model: {MODELS[0]}")
+    log(f"Fallback model: {MODELS[1]}")
+
+    for index in range(1, count + 1):
+
+        log("")
+        log(f"Generating video {index}/{count}...")
+
+        existing = sorted(
+            (OUTPUT_DIR / today).glob(
+                f"short-{index:02d}-*.json"
+            )
+        )
+
+        if existing:
+
+            clean, errors, warnings = (
+                load_production(existing[0])
+            )
+
+            if errors:
+
+                log(
+                    "Existing file is invalid: "
+                    + " | ".join(errors)
+                )
+
+                continue
+
+            log(f"SKIPPED: {existing[0]}")
+            successful += 1
+            continue
+
+        if all(
+            model in DISABLED_MODELS
+            for model in MODELS
+        ):
+
+            log("STOP: All models unavailable.")
+            break
+
+        try:
+
+            clean, warnings = generate_one(
+                index, today, titles, api_key
+            )
+
+            path = save_production(
+                clean, today, index
+            )
+
+            titles.append(clean["title"])
+            successful += 1
+
+            log(f"SUCCESS: {path}")
+            log(f"Title: {clean['title']}")
+
+            log(
+                "Estimated duration: "
+                f"{clean['estimated_seconds']}s"
+            )
+
+            for warning in warnings:
+
+                log(f"WARNING: {warning}")
+
+        except GeminiAPIError as exc:
+
+            log(f"API ERROR: {exc}")
+            break
+
+        except Exception as exc:
+
+            log(
+                f"FAILED: video {index}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+        if index < count and not all(
+            model in DISABLED_MODELS
+            for model in MODELS
+        ):
+            time.sleep(15)
+
+    log("")
+    log("=" * 50)
+
+    log(
+        f"FINISHED: {successful}/{count} "
+        "productions generated or already available."
+    )
+
+    log("=" * 50)
+
+    return 0 if successful == count else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main())
